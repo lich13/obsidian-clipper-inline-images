@@ -11,6 +11,7 @@ type DnrRule = {
 	};
 	condition: {
 		urlFilter: string;
+		initiatorDomains: string[];
 		resourceTypes: string[];
 	};
 };
@@ -22,6 +23,7 @@ type DeclarativeNetRequestApi = {
 export interface FetchWithPageRefererOptions {
 	dnr?: DeclarativeNetRequestApi;
 	fetchImpl?: typeof fetch;
+	signal?: AbortSignal;
 	ruleId?: number;
 }
 
@@ -34,9 +36,13 @@ export async function fetchWithPageReferer(
 	options: FetchWithPageRefererOptions = {}
 ): Promise<Response> {
 	const fetchImpl = options.fetchImpl || fetch;
-	const fetchOptions = buildImageFetchOptions(referrerUrl);
+	const fetchOptions: RequestInit = {
+		credentials: 'include',
+		cache: 'no-store',
+		signal: options.signal
+	};
 	const dnr = options.dnr || getDeclarativeNetRequestApi();
-	const rule = buildRefererRule(url, referrerUrl, options.ruleId || allocateRefererRuleId());
+	const rule = dnr && buildRefererRule(url, referrerUrl, options.ruleId || allocateRefererRuleId());
 
 	if (!dnr || !rule) {
 		return fetchImpl(url, fetchOptions);
@@ -57,13 +63,6 @@ export async function fetchWithPageReferer(
 			});
 		}
 	}
-}
-
-function buildImageFetchOptions(_referrerUrl?: string): RequestInit {
-	return {
-		credentials: 'include',
-		cache: 'no-store'
-	};
 }
 
 function buildRefererRule(url: string, referrerUrl: string | undefined, ruleId: number): DnrRule | null {
@@ -87,11 +86,13 @@ function buildRefererRule(url: string, referrerUrl: string | undefined, ruleId: 
 			requestHeaders: [{
 				header: 'Referer',
 				operation: 'set',
-				value: referrerUrl
+				value: referrerUrl.split('#')[0]
 			}]
 		},
 		condition: {
 			urlFilter: `||${requestDomain}/`,
+			// Only the extension's own requests; other tabs keep their real Referer.
+			initiatorDomains: [chrome.runtime.id],
 			resourceTypes: ['xmlhttprequest', 'image', 'other']
 		}
 	};

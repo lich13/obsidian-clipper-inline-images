@@ -6,6 +6,7 @@ import { debounce } from './utils/debounce';
 import { Settings } from './types/types';
 import { debugLog } from './utils/debug';
 import { fetchWithPageReferer } from './utils/referer-fetch';
+import { fetchImageDataUri, ImageFetchResult } from './utils/image-data-uri';
 
 const YOUTUBE_EMBED_RULE_ID = 9001;
 const YOUTUBE_INNERTUBE_RULE_ID = 9002;
@@ -302,42 +303,33 @@ async function nativeFetch(url: string, options?: any): Promise<{ ok: boolean; s
 	}
 }
 
-interface FetchImageAsDataUriResult {
-	success: boolean;
-	dataUri?: string;
-	error?: string;
+async function fetchImageAsDataUri(url: string, referrerUrl?: string, tabId?: number): Promise<ImageFetchResult> {
+	const fromBackground = () => fetchImageDataUri(signal => fetchWithPageReferer(url, referrerUrl, { signal }));
+	const fromPage = () => fetchImageAsDataUriFromPage(url, tabId);
+
+	// The page can read its own images straight from the HTTP cache. Images on
+	// other hosts usually fail CORS there, so those go through the background first.
+	const [first, second] = isSameOrigin(url, referrerUrl)
+		? [fromPage, fromBackground]
+		: [fromBackground, fromPage];
+
+	const result = await first();
+	// A host that hangs for one route will hang for the other, so do not wait twice.
+	if (result.success || result.timedOut) return result;
+
+	const fallback = await second();
+	return fallback.success ? fallback : result;
 }
 
-async function fetchImageAsDataUri(url: string, referrerUrl?: string, tabId?: number): Promise<FetchImageAsDataUriResult> {
-	const backgroundResult = await fetchImageAsDataUriFromBackground(url, referrerUrl);
-	if (backgroundResult.success) {
-		return backgroundResult;
-	}
-
-	const pageResult = await fetchImageAsDataUriFromPage(url, tabId);
-	if (pageResult.success) {
-		return pageResult;
-	}
-
-	return backgroundResult;
-}
-
-async function fetchImageAsDataUriFromBackground(url: string, referrerUrl?: string): Promise<FetchImageAsDataUriResult> {
+function isSameOrigin(url: string, pageUrl?: string): boolean {
 	try {
-		const response = await fetchWithPageReferer(url, referrerUrl);
-		if (!response.ok) {
-			return { success: false, error: `HTTP ${response.status}` };
-		}
-
-		const mimeType = getImageMimeType(response.headers.get('content-type') || '', response.url || url);
-		const dataUri = `data:${mimeType};base64,${arrayBufferToBase64(await response.arrayBuffer())}`;
-		return { success: true, dataUri };
-	} catch (error) {
-		return { success: false, error: error instanceof Error ? error.message : String(error) };
+		return new URL(url).origin === new URL(pageUrl || '').origin;
+	} catch {
+		return false;
 	}
 }
 
-async function fetchImageAsDataUriFromPage(url: string, tabId?: number): Promise<FetchImageAsDataUriResult> {
+async function fetchImageAsDataUriFromPage(url: string, tabId?: number): Promise<ImageFetchResult> {
 	if (!tabId) {
 		return { success: false, error: 'No source tab for page image fetch' };
 	}
@@ -347,45 +339,11 @@ async function fetchImageAsDataUriFromPage(url: string, tabId?: number): Promise
 		const response = await browser.tabs.sendMessage(tabId, {
 			action: 'fetchImageAsDataUriFromPage',
 			url
-		}) as FetchImageAsDataUriResult;
+		}) as ImageFetchResult;
 		return response || { success: false, error: 'Empty page image fetch response' };
 	} catch (error) {
 		return { success: false, error: error instanceof Error ? error.message : String(error) };
 	}
-}
-
-function getImageMimeType(contentType: string, url: string): string {
-	const normalizedContentType = contentType.split(';')[0].trim().toLowerCase();
-	if (normalizedContentType.startsWith('image/')) {
-		return normalizedContentType;
-	}
-
-	let pathname = url;
-	try {
-		pathname = new URL(url).pathname;
-	} catch {
-		// Use the raw URL as a fallback for extension and malformed URLs.
-	}
-
-	pathname = pathname.toLowerCase();
-	if (pathname.endsWith('.png')) return 'image/png';
-	if (pathname.endsWith('.jpg') || pathname.endsWith('.jpeg')) return 'image/jpeg';
-	if (pathname.endsWith('.webp')) return 'image/webp';
-	if (pathname.endsWith('.gif')) return 'image/gif';
-	if (pathname.endsWith('.svg')) return 'image/svg+xml';
-	if (pathname.endsWith('.avif')) return 'image/avif';
-	return 'image/jpeg';
-}
-
-function arrayBufferToBase64(buffer: ArrayBuffer): string {
-	let binary = '';
-	const bytes = new Uint8Array(buffer);
-	const chunkSize = 0x1000;
-	for (let index = 0; index < bytes.length; index += chunkSize) {
-		const chunk = bytes.subarray(index, index + chunkSize);
-		binary += String.fromCharCode(...chunk);
-	}
-	return btoa(binary);
 }
 
 // Fetch proxy for extension pages (reader, highlights).

@@ -1,109 +1,122 @@
-import { describe, expect, test } from 'vitest';
-import { inlineRemoteImages } from './inline-images';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { createImageDownloader, inlineRemoteImages, prefetchRemoteImages } from './inline-images';
 
 const dataUri = 'data:image/png;base64,QUJD';
+const download = async () => dataUri;
 
 describe('inlineRemoteImages', () => {
-	test('converts remote markdown images to data URIs', async () => {
-		const result = await inlineRemoteImages('before ![Alt](https://example.com/a.png) after', {
-			fetchImageAsDataUri: async () => dataUri
-		});
+	beforeEach(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
+	afterEach(() => { vi.restoreAllMocks(); });
 
-		expect(result.markdown).toBe(`before ![Alt](${dataUri}) after`);
-		expect(result.stats.found).toBe(1);
-		expect(result.stats.converted).toBe(1);
-		expect(result.stats.failed).toBe(0);
+	test.each([
+		['plain image', 'before ![Alt](https://example.com/a.png) after', `before ![Alt](${dataUri}) after`],
+		['title', '![Alt](https://example.com/a.png "Title")', `![Alt](${dataUri} "Title")`],
+		['angle-bracket URL', '![](<https://example.com/a image.png>)', `![](${dataUri})`],
+		['whitespace before the URL group', '![]\n(https://example.com/a.png)', `![](${dataUri})`],
+		['parentheses in the URL', '![](https://example.com/a_(1).png) (note)', `![](${dataUri}) (note)`],
+		['brackets in the alt text', '![[1] Alt](https://example.com/a.png)', `![[1] Alt](${dataUri})`],
+		['line break in the alt text', '![one\ntwo](https://example.com/a.png)', `![one\ntwo](${dataUri})`],
+		['image inside a link', '[![](https://example.com/a.png)](https://example.com)', `[![](${dataUri})](https://example.com)`]
+	])('converts a markdown image: %s', async (_name, markdown, expected) => {
+		const result = await inlineRemoteImages(markdown, download);
+
+		expect(result.markdown).toBe(expected);
+		expect(result.stats).toEqual({ found: 1, converted: 1, errors: [] });
 	});
 
-	test('preserves markdown image titles', async () => {
-		const result = await inlineRemoteImages('![Alt](https://example.com/a.png "Title")', {
-			fetchImageAsDataUri: async () => dataUri
-		});
+	test('swaps the source of raw img tags in place', async () => {
+		const urls: string[] = [];
+		const result = await inlineRemoteImages(
+			'<td><img data-src="https://example.com/lazy.png" srcset="https://example.com/2x.png 2x" src="https://example.com/a.png?w=1&amp;h=2" width="40"></td>',
+			async (url) => { urls.push(url); return dataUri; }
+		);
 
-		expect(result.markdown).toBe(`![Alt](${dataUri} "Title")`);
+		expect(urls).toEqual(['https://example.com/a.png?w=1&h=2']);
+		expect(result.markdown).toBe(`<td><img data-src="https://example.com/lazy.png" src="${dataUri}" width="40"></td>`);
 	});
 
-	test('converts angle-bracket markdown image URLs', async () => {
-		const result = await inlineRemoteImages('![](<https://example.com/a image.png>)', {
-			fetchImageAsDataUri: async () => dataUri
-		});
+	test('ignores attribute-like text inside quoted attributes', async () => {
+		const result = await inlineRemoteImages(
+			`<img alt="a > b src='https://example.com/x.png'" src="https://example.com/a.png">`, download);
 
-		expect(result.markdown).toBe(`![](${dataUri})`);
+		expect(result.markdown).toBe(`<img alt="a > b src='https://example.com/x.png'" src="${dataUri}">`);
 	});
 
-	test('converts markdown images with whitespace before the URL group', async () => {
-		const result = await inlineRemoteImages('![]\n(https://example.com/a.png)', {
-			fetchImageAsDataUri: async () => dataUri
-		});
+	test.each([
+		['fenced block', '```md\n![](https://example.com/a.png)\n```'],
+		['fenced block in a quote', '> ~~~\n> ![](https://example.com/a.png)\n> ~~~'],
+		['fence characters inside a block', '~~~\n~~~more text\n![](https://example.com/a.png)\n~~~'],
+		['fenced block in a list', '- ```\n  ![](https://example.com/a.png)\n  ```'],
+		['code span', 'Write `![](https://example.com/a.png)` here'],
+		['data URI', '![](data:image/png;base64,AAAA)'],
+		['local path', '![](Images/local.png)']
+	])('leaves other content alone: %s', async (_name, markdown) => {
+		const result = await inlineRemoteImages(`${markdown}\n\n![](https://example.com/b.png)`, download);
 
-		expect(result.markdown).toBe(`![](${dataUri})`);
+		expect(result.markdown).toBe(`${markdown}\n\n![](${dataUri})`);
 	});
 
-	test('passes page referrer to image fetcher for hotlink-protected CDNs', async () => {
-		let seenReferrer = '';
-		let seenTabId = 0;
-		const sspaiImage = 'https://cdnfile.sspai.com/2026/05/13/f14c808edb5c8bc7bcc9dc089cdaa7f1.png?imageView2/2/w/1120/q/90/interlace/1/ignore-error/1/format/webp';
-		const result = await inlineRemoteImages(`![](${sspaiImage})`, {
-			referrerUrl: 'https://sspai.com/post/109708',
-			tabId: 42,
-			fetchImageAsDataUri: async (_url, context) => {
-				seenReferrer = context.referrerUrl || '';
-				seenTabId = context.tabId || 0;
+	test('keeps the URL of images that fail and still converts the others', async () => {
+		const progress: string[] = [];
+		const result = await inlineRemoteImages(
+			'![](https://example.com/missing.png)\n![](https://example.com/a.png)\n![](https://example.com/a.png)',
+			async (url) => {
+				if (url.includes('missing')) throw new Error('HTTP 404');
 				return dataUri;
-			}
-		});
+			},
+			(done, total) => progress.push(`${done}/${total}`)
+		);
 
-		expect(result.markdown).toBe(`![](${dataUri})`);
-		expect(seenReferrer).toBe('https://sspai.com/post/109708');
-		expect(seenTabId).toBe(42);
+		expect(result.markdown).toBe(`![](https://example.com/missing.png)\n![](${dataUri})\n![](${dataUri})`);
+		expect(result.stats).toEqual({
+			found: 3,
+			converted: 2,
+			errors: [{ url: 'https://example.com/missing.png', message: 'HTTP 404' }]
+		});
+		expect(progress).toEqual(['0/2', '1/2', '2/2']);
 	});
+});
 
-	test('converts duplicate image URLs once', async () => {
-		let calls = 0;
-		const result = await inlineRemoteImages('![](https://example.com/a.png)\n![](https://example.com/a.png)', {
-			fetchImageAsDataUri: async () => {
-				calls += 1;
-				return dataUri;
-			}
-		});
+describe('createImageDownloader', () => {
+	test('passes the page context and reuses prefetched images', async () => {
+		const context = { referrerUrl: 'https://sspai.com/post/109708', tabId: 42 };
+		const fetchImage = vi.fn(async () => dataUri);
+		const downloader = createImageDownloader(context, fetchImage);
+		const markdown = '![](https://example.com/a.png)\n![](https://example.com/a.png)';
 
-		expect(calls).toBe(1);
+		prefetchRemoteImages(markdown, downloader);
+		const result = await inlineRemoteImages(markdown, downloader);
+
+		expect(fetchImage).toHaveBeenCalledTimes(1);
+		expect(fetchImage).toHaveBeenCalledWith('https://example.com/a.png', context);
 		expect(result.stats.converted).toBe(2);
-		expect(result.markdown.match(/data:image\/png/g)).toHaveLength(2);
 	});
 
-	test('leaves failed downloads unchanged', async () => {
-		const result = await inlineRemoteImages('![](https://example.com/missing.png)', {
-			fetchImageAsDataUri: async () => {
-				throw new Error('not found');
-			}
-		});
+	test('retries an image that failed earlier', async () => {
+		const fetchImage = vi.fn(async () => dataUri).mockRejectedValueOnce(new Error('offline'));
+		const downloader = createImageDownloader({}, fetchImage);
 
-		expect(result.markdown).toBe('![](https://example.com/missing.png)');
-		expect(result.stats.found).toBe(1);
-		expect(result.stats.converted).toBe(0);
-		expect(result.stats.failed).toBe(1);
-		expect(result.stats.errors[0].message).toBe('not found');
+		await expect(downloader('https://example.com/a.png')).rejects.toThrow('offline');
+		await expect(downloader('https://example.com/a.png')).resolves.toBe(dataUri);
 	});
 
-	test('converts html image tags to markdown image syntax', async () => {
-		const result = await inlineRemoteImages('<p><img src="https://example.com/a.png" alt="A &amp; B"></p>', {
-			fetchImageAsDataUri: async () => dataUri
+	test('limits parallel downloads and finishes all of them, including after failures', async () => {
+		let active = 0;
+		let peak = 0;
+		const downloader = createImageDownloader({}, async (url) => {
+			active += 1;
+			peak = Math.max(peak, active);
+			await new Promise(resolve => setTimeout(resolve, 1));
+			active -= 1;
+			if (url.endsWith('3')) throw new Error('HTTP 500');
+			return dataUri;
 		});
 
-		expect(result.markdown).toBe(`<p>![A & B](${dataUri})</p>`);
-	});
+		const results = await Promise.allSettled(
+			Array.from({ length: 20 }, (_, index) => downloader(`https://example.com/${index}`))
+		);
 
-	test('skips already-local or inline image URLs', async () => {
-		const markdown = '![](data:image/png;base64,AAAA)\n![](Images/local.png)';
-		const result = await inlineRemoteImages(markdown, {
-			fetchImageAsDataUri: async () => {
-				throw new Error('should not fetch');
-			}
-		});
-
-		expect(result.markdown).toBe(markdown);
-		expect(result.stats.found).toBe(0);
-		expect(result.stats.skipped).toBe(2);
+		expect(peak).toBe(6);
+		expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(18);
 	});
 });

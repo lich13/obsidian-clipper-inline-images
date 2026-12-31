@@ -190,6 +190,9 @@
 	#clip-btn {
 		flex: 1;
 		cursor: default;
+		&[data-image-progress]::after {
+			content: '\00a0(' attr(data-image-progress) ')';
+		}
 	}
 	#clip-btn:focus ~ .menu-btn #more-btn {
 		box-shadow: none;

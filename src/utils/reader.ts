@@ -27,6 +27,7 @@ import { copyToClipboard } from './clipboard-utils';
 import { getMessage, initializeI18n } from './i18n';
 import { getFontCss } from './font-utils';
 import { createMarkdownContent } from 'defuddle/full';
+import { createImageDownloader, inlineRemoteImages } from './inline-images';
 import { saveFile } from './file-utils';
 import { parseForClip } from './clip-utils';
 import { updateSidebarWidth, addResizeHandle, cleanupResizeHandlers } from './iframe-resize';
@@ -272,14 +273,18 @@ export class Reader {
 
 			item.addEventListener('click', async () => {
 				if (action === 'copyToClipboard') {
-					const originalText = itemLabel.textContent;
-					if (Reader.isReaderPage) {
-						Reader.copyMarkdownOnReaderPage(doc);
-					} else {
-						browser.runtime.sendMessage({ action: 'copyMarkdownToClipboard' });
+					// Images are downloaded before the text is copied, so wait before showing "copied".
+					itemLabel.textContent = `${getMessage(action)}…`;
+					try {
+						if (Reader.isReaderPage) {
+							await Reader.copyMarkdownOnReaderPage(doc);
+						} else {
+							await browser.runtime.sendMessage({ action: 'copyMarkdownToClipboard' });
+						}
+						itemLabel.textContent = getMessage('copied');
+					} finally {
+						setTimeout(() => { itemLabel.textContent = getMessage(action); }, 2000);
 					}
-					itemLabel.textContent = getMessage('copied');
-					setTimeout(() => { itemLabel.textContent = originalText; }, 2000);
 				} else if (action === 'saveFile') {
 					clipDropdown.classList.remove('is-open');
 					if (Reader.isReaderPage) {
@@ -2745,11 +2750,14 @@ export class Reader {
 		container.addEventListener('animationend', () => hl().repositionHighlights(), { once: true });
 	}
 
-	static copyMarkdownOnReaderPage(doc: Document): void {
+	static async copyMarkdownOnReaderPage(doc: Document): Promise<void> {
 		try {
 			const defuddled = parseForClip(doc);
-			const markdown = createMarkdownContent(defuddled.content, doc.URL);
-			navigator.clipboard.writeText(markdown).catch(() => {
+			const { markdown } = await inlineRemoteImages(
+				createMarkdownContent(defuddled.content, doc.URL),
+				createImageDownloader({ referrerUrl: doc.URL })
+			);
+			await navigator.clipboard.writeText(markdown).catch(() => {
 				const textArea = doc.createElement('textarea');
 				textArea.value = markdown;
 				doc.body.appendChild(textArea);
@@ -2765,7 +2773,10 @@ export class Reader {
 	static async saveMarkdownOnReaderPage(doc: Document): Promise<void> {
 		try {
 			const defuddled = parseForClip(doc);
-			const markdown = createMarkdownContent(defuddled.content, doc.URL);
+			const { markdown } = await inlineRemoteImages(
+				createMarkdownContent(defuddled.content, doc.URL),
+				createImageDownloader({ referrerUrl: doc.URL })
+			);
 			const title = defuddled.title || doc.title || 'Untitled';
 			const fileName = title.replace(/[/\\?%*:|"<>]/g, '-');
 			await saveFile({ content: markdown, fileName, mimeType: 'text/markdown' });

@@ -14,7 +14,7 @@ import { addBrowserClassToHtml, detectBrowser } from '../utils/browser-detection
 import { createElementWithClass } from '../utils/dom-utils';
 import { initializeInterpreter, handleInterpreterUI, collectPromptVariables } from '../utils/interpreter';
 import { adjustNoteNameHeight } from '../utils/ui-utils';
-import { debugLog } from '../utils/debug';
+import { debugLog, isDebugMode } from '../utils/debug';
 import { showVariables, initializeVariablesPanel, updateVariablesPanel } from '../managers/inspect-variables';
 import { isBlankPage, isValidUrl, isRestrictedUrl } from '../utils/active-tab-manager';
 import { memoizeWithExpiration } from '../utils/memoize';
@@ -23,7 +23,7 @@ import { sanitizeFileName } from '../utils/string-utils';
 import { saveFile } from '../utils/file-utils';
 import { translatePage, getMessage, setupLanguageAndDirection } from '../utils/i18n';
 import { formatPropertyValue } from '../utils/shared';
-import { inlineRemoteImages } from '../utils/inline-images';
+import { createImageDownloader, ImageDownloader, inlineRemoteImages, prefetchRemoteImages } from '../utils/inline-images';
 
 interface ReaderModeResponse {
 	success: boolean;
@@ -72,37 +72,75 @@ function getPropertiesFromDOM(): Property[] {
 	}) as Property[];
 }
 
-async function inlineNoteContentImages(noteContent: string, referrerUrl = ''): Promise<string> {
-	const result = await inlineRemoteImages(noteContent, { referrerUrl, tabId: currentTabId });
-
-	if (result.stats.found > 0) {
-		debugLog('Images', `Inlined ${result.stats.converted}/${result.stats.found} remote images`);
-	}
-
-	if (result.stats.failed > 0) {
-		console.warn('[Obsidian Clipper] Some images could not be inlined:', result.stats.errors);
-	}
-
-	return result.markdown;
+// Tracks whether the fields hold the page content. Saving waits for this, because a
+// quick clip or an early click can arrive while the page is still being extracted.
+function createFieldsRefresh() {
+	let markReady!: () => void;
+	let fail!: () => void;
+	const ready = new Promise<void>((resolve, reject) => {
+		markReady = resolve;
+		fail = () => reject(new Error('The page content could not be loaded'));
+	});
+	ready.catch(() => { /* The error is already shown in the clipper. */ });
+	return { started: false, ready, markReady, fail };
 }
 
-async function getCurrentReferrerUrl(): Promise<string> {
-	if (!currentTabId) return '';
+let fieldsRefresh = createFieldsRefresh();
+
+// Keeps the images of the current page, so they are downloaded once per page.
+let imageDownloader: ImageDownloader | undefined;
+
+let isSaving = false;
+
+// Runs one save at a time, once the fields are filled.
+async function runSave(save: () => Promise<void>): Promise<void> {
+	if (isSaving) return;
+
+	isSaving = true;
+	try {
+		await fieldsRefresh.ready;
+		await save();
+	} finally {
+		isSaving = false;
+	}
+}
+
+async function waitForRunningInterpreter(): Promise<void> {
+	const interpretBtn = document.getElementById('interpret-btn') as HTMLButtonElement | null;
+	if (interpretBtn?.classList.contains('processing')) {
+		await waitForInterpreter(interpretBtn);
+	}
+}
+
+// Reads everything a save needs besides the content. Call this before waiting for images:
+// the side panel refills the fields when the active tab changes.
+function captureSaveTarget() {
+	return {
+		tabId: currentTabId,
+		tabInfo: getCurrentTabInfo(),
+		noteName: (document.getElementById('note-name-field') as HTMLTextAreaElement | null)?.value || '',
+		path: (document.getElementById('path-name-field') as HTMLInputElement | null)?.value || '',
+		vault: (document.getElementById('vault-select') as HTMLSelectElement | null)?.value || ''
+	};
+}
+
+type SaveTarget = ReturnType<typeof captureSaveTarget>;
+
+// Builds the final note from the current field values, with remote images embedded.
+async function buildFileContent(): Promise<string> {
+	const noteContent = (document.getElementById('note-content-field') as HTMLTextAreaElement).value;
+	const properties = getPropertiesFromDOM();
+	const download = imageDownloader ?? createImageDownloader({ tabId: currentTabId });
+	const clipButton = document.getElementById('clip-btn');
 
 	try {
-		return (await getTabInfo(currentTabId)).url || '';
-	} catch (error) {
-		console.warn('[Obsidian Clipper] Failed to get image referrer URL:', error);
-		return '';
+		const { markdown } = await inlineRemoteImages(noteContent, download, (done, total) => {
+			if (clipButton) clipButton.dataset.imageProgress = `${done}/${total}`;
+		});
+		return await generateFrontmatter(properties) + markdown;
+	} finally {
+		delete clipButton?.dataset.imageProgress;
 	}
-}
-
-async function buildFileContentWithInlineImages(properties: Property[], noteContent: string): Promise<string> {
-	const frontmatter = await generateFrontmatter(properties);
-	const referrerUrl = await getCurrentReferrerUrl();
-	const markdown = await inlineNoteContentImages(noteContent, referrerUrl);
-
-	return frontmatter + markdown;
 }
 
 // Helper function to get tab info from background script
@@ -125,14 +163,15 @@ async function getTabInfo(tabId: number): Promise<{ id: number; url: string }> {
 
 // Helper function to get current tab URL and title for stats
 async function getCurrentTabInfo(): Promise<{ url: string; title?: string }> {
-	if (!currentTabId) {
+	const tabId = currentTabId;
+	if (!tabId) {
 		return { url: '' };
 	}
 	
 	try {
-		const tab = await getTabInfo(currentTabId);
+		const tab = await getTabInfo(tabId);
 		// Try to get the title from the extracted content if available
-		const extractedData = await memoizedExtractPageContent(currentTabId);
+		const extractedData = await memoizedExtractPageContent(tabId);
 		return { 
 			url: tab.url, 
 			title: extractedData?.title || document.title 
@@ -279,7 +318,7 @@ function setupStorageListeners() {
 function setupMessageListeners() {
 	browser.runtime.onMessage.addListener((request: any, sender: browser.Runtime.MessageSender, sendResponse: (response?: any) => void) => {
 		if (request.action === "triggerQuickClip") {
-			handleClipObsidian().then(() => {
+			runSave(handleClipObsidian).then(() => {
 				sendResponse({success: true});
 			}).catch((error) => {
 				console.error('Error in handleClipObsidian:', error);
@@ -497,38 +536,27 @@ function setupEventListeners(tabId: number) {
 	}
 
 	if (copyContentButton) {
-		copyContentButton.addEventListener('click', async () => {
-			const properties = getPropertiesFromDOM();
-
-			const noteContentField = document.getElementById('note-content-field') as HTMLTextAreaElement;
-			const fileContent = await buildFileContentWithInlineImages(properties, noteContentField.value);
-			
-			await copyToClipboard(fileContent);
-		});
+		copyContentButton.addEventListener('click', () => runSave(copyContent));
 	}
 
 	if (saveDownloadsButton) {
-		saveDownloadsButton.addEventListener('click', handleSaveToDownloads);
+		saveDownloadsButton.addEventListener('click', () => runSave(handleSaveToDownloads));
 	}
 
 	const shareButtons = document.querySelectorAll('.share-content');
 	if (shareButtons) {
 		shareButtons.forEach(button => {
-			button.addEventListener('click', async (e) => {
-				// Get content synchronously
-				const properties = getPropertiesFromDOM();
-
-				const noteContentField = document.getElementById('note-content-field') as HTMLTextAreaElement;
-				const fileContent = await buildFileContentWithInlineImages(properties, noteContentField.value);
-
-				// Call share directly from the click handler
-				const noteNameField = document.getElementById('note-name-field') as HTMLInputElement;
-				let fileName = noteNameField?.value || 'untitled';
-				fileName = sanitizeFileName(fileName);
+			button.addEventListener('click', () => runSave(async () => {
+				await waitForRunningInterpreter();
+				const target = captureSaveTarget();
+				let fileName = sanitizeFileName(target.noteName || 'untitled');
 				if (!fileName.toLowerCase().endsWith('.md')) {
 					fileName += '.md';
 				}
 
+				const fileContent = await buildFileContent();
+
+				// Call share directly from the click handler
 				if (navigator.share && navigator.canShare) {
 					const blob = new Blob([fileContent], { type: 'text/markdown;charset=utf-8' });
 					const file = new File([blob], fileName, { type: 'text/markdown;charset=utf-8' });
@@ -539,15 +567,10 @@ function setupEventListeners(tabId: number) {
 					};
 
 					if (navigator.canShare(shareData)) {
-						const pathField = document.getElementById('path-name-field') as HTMLInputElement;
-						const vaultDropdown = document.getElementById('vault-select') as HTMLSelectElement;
-						const path = pathField?.value || '';
-						const vault = vaultDropdown?.value || '';
-
 						navigator.share(shareData)
 							.then(async () => {
-								const tabInfo = await getCurrentTabInfo();
-								await incrementStat('share', vault, path, tabInfo.url, tabInfo.title);
+								const tabInfo = await target.tabInfo;
+								await incrementStat('share', target.vault, target.path, tabInfo.url, tabInfo.title);
 								const moreDropdown = document.getElementById('more-dropdown');
 								if (moreDropdown) {
 									moreDropdown.classList.remove('show');
@@ -558,7 +581,7 @@ function setupEventListeners(tabId: number) {
 							});
 					}
 				}
-			});
+			}));
 		});
 	}
 
@@ -686,6 +709,13 @@ async function refreshFields(tabId: number, { checkTemplateTriggers = true, rebu
 		return;
 	}
 
+	// A save requested before the first refresh waits for that one.
+	if (fieldsRefresh.started) {
+		fieldsRefresh = createFieldsRefresh();
+	}
+	const refresh = fieldsRefresh;
+	refresh.started = true;
+
 	try {
 		const tab = await getTabInfo(tabId);
 		if (!tab.url || isBlankPage(tab.url)) {
@@ -710,6 +740,8 @@ async function refreshFields(tabId: number, { checkTemplateTriggers = true, rebu
 				const data = await extractionPromise;
 				return data?.schemaOrgData;
 			};
+
+			imageDownloader = createImageDownloader({ referrerUrl: tab.url, tabId });
 
 			const matchedTemplate = await findMatchingTemplate(tab.url, getSchemaOrgData);
 			if (matchedTemplate) {
@@ -754,6 +786,7 @@ async function refreshFields(tabId: number, { checkTemplateTriggers = true, rebu
 					tabId,
 					currentTemplate,
 					initializedContent.currentVariables,
+					refresh.markReady,
 					extractedData.schemaOrgData
 				);
 
@@ -769,6 +802,9 @@ async function refreshFields(tabId: number, { checkTemplateTriggers = true, rebu
 		console.error('Error refreshing fields:', error);
 		const errorMessage = error instanceof Error ? error.message : 'An unknown error occurred';
 		showError(errorMessage);
+	} finally {
+		// No effect once the fields are ready.
+		refresh.fail();
 	}
 }
 
@@ -907,7 +943,7 @@ function buildTemplateFieldsSkeleton(template: Template | null) {
 	}
 }
 
-async function fillTemplateFieldValues(currentTabId: number, template: Template | null, variables: { [key: string]: string }, schemaOrgData?: any) {
+async function fillTemplateFieldValues(currentTabId: number, template: Template | null, variables: { [key: string]: string }, onFieldsReady: () => void, schemaOrgData?: any) {
 	if (!template) return;
 
 	const currentUrl = currentTabId ? (await getTabInfo(currentTabId)).url || '' : '';
@@ -927,9 +963,6 @@ async function fillTemplateFieldValues(currentTabId: number, template: Template 
 			? memoizedCompileTemplate(currentTabId!, template.noteContentFormat, variables, currentUrl)
 			: Promise.resolve('')
 	]);
-	const formattedContentWithInlineImages = template.noteContentFormat
-		? await inlineNoteContentImages(formattedContent, currentUrl)
-		: '';
 
 	// Fill property values into existing DOM elements
 	for (let i = 0; i < template.properties.length; i++) {
@@ -963,12 +996,21 @@ async function fillTemplateFieldValues(currentTabId: number, template: Template 
 
 	const noteContentField = document.getElementById('note-content-field') as HTMLTextAreaElement;
 	if (noteContentField) {
-		noteContentField.value = formattedContentWithInlineImages;
+		noteContentField.value = formattedContent;
+	}
+
+	// The side panel stays open and follows the active tab, so it only downloads
+	// images when a note is saved. Elsewhere, opening the clipper implies a clip.
+	if (imageDownloader && (!isSidePanel || isIframe)) {
+		prefetchRemoteImages(formattedContent, imageDownloader);
 	}
 
 	if (generalSettings.interpreterEnabled) {
 		await initializeInterpreter(template, variables, currentTabId!, currentUrl);
+	}
+	onFieldsReady();
 
+	if (generalSettings.interpreterEnabled) {
 		const promptVariables = collectPromptVariables(template);
 
 		if (generalSettings.interpreterAutoRun && promptVariables.length > 0) {
@@ -996,8 +1038,10 @@ async function fillTemplateFieldValues(currentTabId: number, template: Template 
 		}
 	}
 
-	const replacedTemplate = await getReplacedTemplate(template, variables, currentTabId!, currentUrl);
-	debugLog('Variables', 'Current template with replaced variables:', JSON.stringify(replacedTemplate, null, 2));
+	if (isDebugMode()) {
+		const replacedTemplate = await getReplacedTemplate(template, variables, currentTabId!, currentUrl);
+		debugLog('Variables', 'Current template with replaced variables:', JSON.stringify(replacedTemplate, null, 2));
+	}
 }
 
 function setupMetadataToggle() {
@@ -1231,7 +1275,7 @@ async function toggleReaderMode(tabId: number) {
 	}
 }
 
-export async function copyToClipboard(content: string) {
+export async function copyToClipboard(content: string, target: SaveTarget) {
 	try {
 		try {
 			await navigator.clipboard.writeText(content);
@@ -1242,13 +1286,8 @@ export async function copyToClipboard(content: string) {
 			});
 		}
 
-		const pathField = document.getElementById('path-name-field') as HTMLInputElement;
-		const vaultDropdown = document.getElementById('vault-select') as HTMLSelectElement;
-		const path = pathField?.value || '';
-		const vault = vaultDropdown?.value || '';
-		
-		const tabInfo = await getCurrentTabInfo();
-		await incrementStat('copyToClipboard', vault, path, tabInfo.url, tabInfo.title);
+		const tabInfo = await target.tabInfo;
+		await incrementStat('copyToClipboard', target.vault, target.path, tabInfo.url, tabInfo.title);
 
 		// Change the main button text temporarily
 		const clipButton = document.getElementById('clip-btn');
@@ -1268,30 +1307,22 @@ export async function copyToClipboard(content: string) {
 }
 
 async function handleSaveToDownloads() {
-	try {
-		const noteNameField = document.getElementById('note-name-field') as HTMLInputElement;
-		const pathField = document.getElementById('path-name-field') as HTMLInputElement;
-		const vaultDropdown = document.getElementById('vault-select') as HTMLSelectElement;
-		
-		let fileName = noteNameField?.value || 'untitled';
-		const path = pathField?.value || '';
-		const vault = vaultDropdown?.value || '';
-		
-		const properties = getPropertiesFromDOM();
+	await waitForRunningInterpreter();
 
-		const noteContentField = document.getElementById('note-content-field') as HTMLTextAreaElement;
-		const fileContent = await buildFileContentWithInlineImages(properties, noteContentField.value);
+	try {
+		const target = captureSaveTarget();
+		const fileContent = await buildFileContent();
 
 		await saveFile({
 			content: fileContent,
-			fileName,
+			fileName: target.noteName || 'untitled',
 			mimeType: 'text/markdown',
-			tabId: currentTabId,
+			tabId: target.tabId,
 			onError: (error) => showError('failedToSaveFile')
 		});
 
-		const tabInfo = await getCurrentTabInfo();
-		await incrementStat('saveFile', vault, path, tabInfo.url, tabInfo.title);
+		const tabInfo = await target.tabInfo;
+		await incrementStat('saveFile', target.vault, target.path, tabInfo.url, tabInfo.title);
 
 		const moreDropdown = document.getElementById('more-dropdown');
 		if (moreDropdown) {
@@ -1316,24 +1347,24 @@ function determineMainAction() {
 	switch (loadedSettings.saveBehavior) {
 		case 'copyToClipboard':
 			mainButton.textContent = getMessage('copyToClipboard');
-			mainButton.onclick = () => copyContent();
+			mainButton.onclick = () => runSave(copyContent);
 			// Add direct actions to secondary
-			addSecondaryAction(secondaryActions, 'addToObsidian', () => handleClipObsidian());
-			addSecondaryAction(secondaryActions, 'saveFile', handleSaveToDownloads);
+			addSecondaryAction(secondaryActions, 'addToObsidian', () => runSave(handleClipObsidian));
+			addSecondaryAction(secondaryActions, 'saveFile', () => runSave(handleSaveToDownloads));
 			break;
 		case 'saveFile':
 			mainButton.textContent = getMessage('saveFile');
-			mainButton.onclick = () => handleSaveToDownloads();
+			mainButton.onclick = () => runSave(handleSaveToDownloads);
 			// Add direct actions to secondary
-			addSecondaryAction(secondaryActions, 'addToObsidian', () => handleClipObsidian());
-			addSecondaryAction(secondaryActions, 'copyToClipboard', copyContent);
+			addSecondaryAction(secondaryActions, 'addToObsidian', () => runSave(handleClipObsidian));
+			addSecondaryAction(secondaryActions, 'copyToClipboard', () => runSave(copyContent));
 			break;
 		default: // 'addToObsidian'
 			mainButton.textContent = getMessage('addToObsidian');
-			mainButton.onclick = () => handleClipObsidian();
+			mainButton.onclick = () => runSave(handleClipObsidian);
 			// Add direct actions to secondary
-			addSecondaryAction(secondaryActions, 'copyToClipboard', copyContent);
-			addSecondaryAction(secondaryActions, 'saveFile', handleSaveToDownloads);
+			addSecondaryAction(secondaryActions, 'copyToClipboard', () => runSave(copyContent));
+			addSecondaryAction(secondaryActions, 'saveFile', () => runSave(handleSaveToDownloads));
 	}
 }
 
@@ -1342,8 +1373,6 @@ async function handleClipObsidian(): Promise<void> {
 
 	const vaultDropdown = document.getElementById('vault-select') as HTMLSelectElement;
 	const noteContentField = document.getElementById('note-content-field') as HTMLTextAreaElement;
-	const noteNameField = document.getElementById('note-name-field') as HTMLInputElement;
-	const pathField = document.getElementById('path-name-field') as HTMLInputElement;
 	const interpretBtn = document.getElementById('interpret-btn') as HTMLButtonElement;
 
 	if (!vaultDropdown || !noteContentField) {
@@ -1362,19 +1391,18 @@ async function handleClipObsidian(): Promise<void> {
 			}
 		}
 
-		// Gather content
-		const properties = getPropertiesFromDOM();
+		const { behavior } = currentTemplate;
+		const target = captureSaveTarget();
+		const selectedVault = target.vault || currentTemplate.vault || '';
+		const isDailyNote = behavior === 'append-daily' || behavior === 'prepend-daily';
+		const noteName = isDailyNote ? '' : target.noteName;
+		const path = isDailyNote ? '' : target.path;
 
-		const fileContent = await buildFileContentWithInlineImages(properties, noteContentField.value);
+		const fileContent = await buildFileContent();
 
 		// Save to Obsidian
-		const selectedVault = vaultDropdown.value || currentTemplate.vault || '';
-		const isDailyNote = currentTemplate.behavior === 'append-daily' || currentTemplate.behavior === 'prepend-daily';
-		const noteName = isDailyNote ? '' : noteNameField?.value || '';
-		const path = isDailyNote ? '' : pathField?.value || '';
-
-		await saveToObsidian(fileContent, noteName, path, selectedVault, currentTemplate.behavior);
-		const tabInfo = await getCurrentTabInfo();
+		await saveToObsidian(fileContent, noteName, path, selectedVault, behavior);
+		const tabInfo = await target.tabInfo;
 		await incrementStat('addToObsidian', selectedVault, path, tabInfo.url, tabInfo.title);
 
 		lastSelectedVault = selectedVault;
@@ -1427,11 +1455,9 @@ function getActionIcon(actionType: string): string {
 }
 
 async function copyContent() {
-	const properties = getPropertiesFromDOM();
-
-	const noteContentField = document.getElementById('note-content-field') as HTMLTextAreaElement;
-	const fileContent = await buildFileContentWithInlineImages(properties, noteContentField.value);
-	await copyToClipboard(fileContent);
+	await waitForRunningInterpreter();
+	const target = captureSaveTarget();
+	await copyToClipboard(await buildFileContent(), target);
 }
 
 // Update the resize event listener to use the debounced version

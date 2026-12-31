@@ -1,7 +1,10 @@
-import { describe, expect, test, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
 import { fetchWithPageReferer } from './referer-fetch';
 
 describe('fetchWithPageReferer', () => {
+	beforeAll(() => { vi.stubGlobal('chrome', { runtime: { id: 'extension-id' } }); });
+	afterAll(() => { vi.unstubAllGlobals(); });
+
 	test('temporarily sets the Referer header with a declarativeNetRequest session rule', async () => {
 		const calls: unknown[] = [];
 		const dnr = {
@@ -13,7 +16,7 @@ describe('fetchWithPageReferer', () => {
 
 		await fetchWithPageReferer(
 			'https://cdnfile.sspai.com/2026/05/13/example.png?format=webp',
-			'https://sspai.com/post/109708',
+			'https://sspai.com/post/109708#comments',
 			{ dnr, fetchImpl, ruleId: 9101 }
 		);
 
@@ -37,6 +40,7 @@ describe('fetchWithPageReferer', () => {
 				},
 				condition: {
 					urlFilter: '||cdnfile.sspai.com/',
+					initiatorDomains: ['extension-id'],
 					resourceTypes: ['xmlhttprequest', 'image', 'other']
 				}
 			}]
