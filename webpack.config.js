@@ -6,6 +6,16 @@ const ZipPlugin = require('zip-webpack-plugin');
 const package = require('./package.json');
 const webpack = require('webpack');
 const TerserPlugin = require('terser-webpack-plugin');
+const forkManifest = require('./src/manifest.inline-images.json');
+
+// The manifests stay identical to upstream so that its releases merge cleanly.
+// A fork-only release can set a version such as "1.8.6.1" in the fork manifest;
+// it stops applying once upstream moves past 1.8.6.
+function applyForkManifest(content) {
+	const manifest = JSON.parse(content);
+	const version = forkManifest.version?.startsWith(`${manifest.version}.`) ? forkManifest.version : manifest.version;
+	return JSON.stringify({ ...manifest, ...forkManifest, version }, null, '\t');
+}
 
 // Remove .DS_Store files
 function removeDSStore(dir) {
@@ -39,6 +49,7 @@ module.exports = (env, argv) => {
 	const mainConfig = {
 		mode: argv.mode,
 		entry: {
+			'content-loader': './src/content-loader.ts',
 			popup: './src/core/popup.ts',
 			settings: './src/core/settings.ts',
 			highlights: './src/core/highlights.ts',
@@ -141,7 +152,8 @@ module.exports = (env, argv) => {
 					{ 
 						from: isFirefox ? "src/manifest.firefox.json" : 
 							  (isSafari ? "src/manifest.safari.json" : "src/manifest.chrome.json"), 
-						to: "manifest.json" 
+						to: "manifest.json",
+						...(isFirefox || isSafari ? {} : { transform: applyForkManifest })
 					},
 					{ from: "src/popup.html", to: "popup.html" },
 					{ from: "src/side-panel.html", to: "side-panel.html" },

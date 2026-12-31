@@ -1,0 +1,91 @@
+name: Sync upstream release
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: sync-upstream
+
+env:
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      # GitHub disables schedules after 60 days without repository activity; this resets the count.
+      - name: Keep the schedule enabled
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GH_REPO/actions/workflows/sync-upstream.yml/enable"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      # The published release marks a version as done, so a run that stopped halfway is
+      # picked up by the next one, and so is a merge that was resolved by hand.
+      - name: Merge the latest upstream release
+        id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(gh api repos/obsidianmd/obsidian-clipper/releases/latest --jq .tag_name)
+          if ! [[ $version =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+            echo "Unexpected upstream tag: $version" >&2
+            exit 1
+          fi
+          if gh release view "v$version" >/dev/null 2>&1; then
+            echo "v$version is already published."
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git fetch --no-tags https://github.com/obsidianmd/obsidian-clipper.git "refs/tags/$version"
+          git merge -m "Merge upstream $version" FETCH_HEAD
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v4
+        if: steps.merge.outputs.version
+        with:
+          node-version: node
+          check-latest: true
+          cache: npm
+
+      - uses: actions/setup-python@v5
+        if: steps.merge.outputs.version
+        with:
+          python-version: '3.x'
+
+      - name: Test the merged build
+        if: steps.merge.outputs.version
+        run: |
+          npm ci
+          npm test
+          npm run build:chrome
+          python -m pip install playwright==1.63.0
+          python -m playwright install --with-deps chromium
+          python scripts/test-browser-extension.py
+
+      # Pushes made with the workflow token do not start other workflows, so start them here.
+      # The tag run creates the release, so it goes last.
+      - name: Publish
+        if: steps.merge.outputs.version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ steps.merge.outputs.version }}
+        run: |
+          if ! git rev-parse --quiet --verify "refs/tags/$TAG"; then
+            git tag "$TAG"
+            git push --atomic origin HEAD:main "$TAG"
+          fi
+          gh workflow run release-crx.yml --ref main
+          gh workflow run release-crx.yml --ref "$TAG"

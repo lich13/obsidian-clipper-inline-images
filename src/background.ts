@@ -1,12 +1,20 @@
 import browser from 'webextension-polyfill';
 import { detectBrowser } from './utils/browser-detection';
+import { openObsidianUrl } from './utils/obsidian-url';
 import { updateCurrentActiveTab, isValidUrl, isBlankPage, isNormalPageUrl } from './utils/active-tab-manager';
 import { TextHighlightData } from './utils/highlighter';
 import { debounce } from './utils/debounce';
 import { Settings } from './types/types';
 import { debugLog } from './utils/debug';
-import { fetchWithPageReferer } from './utils/referer-fetch';
-import { fetchImageDataUri, ImageFetchResult } from './utils/image-data-uri';
+import { incrementStat } from './utils/storage-utils';
+import { hasStoredHighlights } from './utils/url-utils';
+
+const enMessages: Record<string, { message: string }> = require('./_locales/en/messages.json');
+
+// Safari's bundle has no _locales folder, so browser.i18n returns empty strings there.
+function getMessage(key: string): string {
+	return browser.i18n.getMessage(key) || enMessages[key]?.message || key;
+}
 
 const YOUTUBE_EMBED_RULE_ID = 9001;
 const YOUTUBE_INNERTUBE_RULE_ID = 9002;
@@ -116,6 +124,31 @@ let readerModeState: { [tabId: number]: boolean } = {};
 let hasHighlights = false;
 let isContextMenuCreating = false;
 let popupPorts: { [tabId: number]: browser.Runtime.Port } = {};
+const contentScriptLoads = new Map<number, { url: string; promise: Promise<void> }>();
+// Highlighter mode changes wait on lazy injection, so run them one at a time
+// per tab. Otherwise two quick toggles both read the same starting state.
+const highlighterModeQueues = new Map<number, Promise<unknown>>();
+
+function queueHighlighterModeChange<T>(tabId: number, change: () => Promise<T>): Promise<T> {
+	const previous = highlighterModeQueues.get(tabId) ?? Promise.resolve();
+	const next = previous.catch(() => {}).then(change);
+	highlighterModeQueues.set(tabId, next);
+	next.catch(() => {}).then(() => {
+		if (highlighterModeQueues.get(tabId) === next) {
+			highlighterModeQueues.delete(tabId);
+		}
+	});
+	return next;
+}
+
+// A reload can replace the document without changing its URL. Invalidate the
+// old document's pending load as soon as navigation starts so the replacement
+// document can inject independently.
+browser.tabs.onUpdated.addListener((tabId, changeInfo) => {
+	if (changeInfo.status === 'loading') {
+		contentScriptLoads.delete(tabId);
+	}
+});
 
 async function injectContentScript(tabId: number): Promise<void> {
 	if (browser.scripting) {
@@ -134,12 +167,9 @@ async function injectContentScript(tabId: number): Promise<void> {
 	// Try immediately after injection, then back off with 50ms sleeps.
 	let ready = false;
 	for (let i = 0; i < 8; i++) {
-		try {
-			await browser.tabs.sendMessage(tabId, { action: "ping" });
+		if (await pingContentScript(tabId)) {
 			ready = true;
 			break;
-		} catch {
-			// Not ready yet
 		}
 		await new Promise(resolve => setTimeout(resolve, 50));
 	}
@@ -149,29 +179,70 @@ async function injectContentScript(tabId: number): Promise<void> {
 	debugLog('Clipper', 'Post-injection ping succeeded');
 }
 
-async function ensureContentScriptLoadedInBackground(tabId: number): Promise<void> {
+// Safari can resolve with undefined instead of rejecting when no content script answers.
+async function pingContentScript(tabId: number): Promise<boolean> {
 	try {
-		// First, get the tab information
-		const tab = await browser.tabs.get(tabId);
-
-		// Check if the URL is valid before proceeding
-		if (!tab.url || !isValidUrl(tab.url)) {
-			throw new Error('Invalid URL for content script injection');
-		}
-
-		// Attempt to send a message to the content script
-		await browser.tabs.sendMessage(tabId, { action: "ping" });
-		debugLog('Clipper', 'Content script ping succeeded');
-	} catch (error) {
-		// If the error is about invalid URL, re-throw it
-		if (error instanceof Error && error.message.includes('invalid URL')) {
-			throw error;
-		}
-
-		// If the message fails, the content script is not loaded, so inject it
-		debugLog('Clipper', 'Ping failed, injecting content script...', error);
-		await injectContentScript(tabId);
+		return (await browser.tabs.sendMessage(tabId, { action: "ping" })) !== undefined;
+	} catch {
+		return false;
 	}
+}
+
+async function ensureContentScriptLoadedInBackground(tabId: number): Promise<void> {
+	// Resolve the current page before reusing an in-flight load. A tab can
+	// navigate while injection is pending, and the new document must not reuse
+	// work that was started for the previous URL.
+	const tab = await browser.tabs.get(tabId);
+	if (!tab.url || !isValidUrl(tab.url)) {
+		throw new Error('Invalid URL for content script injection');
+	}
+
+	const existingLoad = contentScriptLoads.get(tabId);
+	if (existingLoad?.url === tab.url) {
+		return existingLoad.promise;
+	}
+
+	const load = (async () => {
+		if (await pingContentScript(tabId)) {
+			debugLog('Clipper', 'Content script ping succeeded');
+		} else {
+			debugLog('Clipper', 'Ping failed, injecting content script...');
+			await injectContentScript(tabId);
+		}
+	})();
+
+	const entry = { url: tab.url, promise: load };
+	contentScriptLoads.set(tabId, entry);
+	try {
+		await load;
+	} finally {
+		if (contentScriptLoads.get(tabId) === entry) {
+			contentScriptLoads.delete(tabId);
+		}
+	}
+}
+
+async function sendMessageToContentScript(tabId: number, message: any): Promise<any> {
+	await ensureContentScriptLoadedInBackground(tabId);
+	return browser.tabs.sendMessage(tabId, message);
+}
+
+async function loadContentScriptForHighlights(tabId: number, rawUrl: string): Promise<boolean> {
+	const [syncData, localData] = await Promise.all([
+		browser.storage.sync.get('highlighter_settings'),
+		browser.storage.local.get('highlights'),
+	]);
+	const highlighterSettings = syncData.highlighter_settings as { alwaysShowHighlights?: boolean } | undefined;
+	if ((highlighterSettings?.alwaysShowHighlights ?? true) === false) {
+		return false;
+	}
+
+	if (!hasStoredHighlights(localData.highlights, rawUrl)) {
+		return false;
+	}
+
+	await ensureContentScriptLoadedInBackground(tabId);
+	return true;
 }
 
 // Route a message to a tab, handling both normal pages (via content script)
@@ -179,8 +250,7 @@ async function ensureContentScriptLoadedInBackground(tabId: number): Promise<voi
 async function routeMessageToTab(tabId: number, message: any): Promise<any> {
 	const tab = await browser.tabs.get(tabId);
 	if (isNormalPageUrl(tab.url)) {
-		await ensureContentScriptLoadedInBackground(tabId);
-		return browser.tabs.sendMessage(tabId, message);
+		return sendMessageToContentScript(tabId, message);
 	} else {
 		return browser.runtime.sendMessage({
 			action: 'extensionPageMessage',
@@ -239,7 +309,9 @@ async function initialize() {
 
 		browser.tabs.onRemoved.addListener((tabId) => {
 			delete highlighterModeState[tabId];
+			highlighterModeQueues.delete(tabId);
 			delete readerModeState[tabId];
+			contentScriptLoads.delete(tabId);
 		});
 		
 		// Initialize context menu
@@ -303,59 +375,12 @@ async function nativeFetch(url: string, options?: any): Promise<{ ok: boolean; s
 	}
 }
 
-async function fetchImageAsDataUri(url: string, referrerUrl?: string, tabId?: number): Promise<ImageFetchResult> {
-	const fromBackground = () => fetchImageDataUri(signal => fetchWithPageReferer(url, referrerUrl, { signal }));
-	const fromPage = () => fetchImageAsDataUriFromPage(url, tabId);
-
-	// The page can read its own images straight from the HTTP cache. Images on
-	// other hosts usually fail CORS there, so those go through the background first.
-	const [first, second] = isSameOrigin(url, referrerUrl)
-		? [fromPage, fromBackground]
-		: [fromBackground, fromPage];
-
-	const result = await first();
-	// A host that hangs for one route will hang for the other, so do not wait twice.
-	if (result.success || result.timedOut) return result;
-
-	const fallback = await second();
-	return fallback.success ? fallback : result;
-}
-
-function isSameOrigin(url: string, pageUrl?: string): boolean {
-	try {
-		return new URL(url).origin === new URL(pageUrl || '').origin;
-	} catch {
-		return false;
-	}
-}
-
-async function fetchImageAsDataUriFromPage(url: string, tabId?: number): Promise<ImageFetchResult> {
-	if (!tabId) {
-		return { success: false, error: 'No source tab for page image fetch' };
-	}
-
-	try {
-		await ensureContentScriptLoadedInBackground(tabId);
-		const response = await browser.tabs.sendMessage(tabId, {
-			action: 'fetchImageAsDataUriFromPage',
-			url
-		}) as ImageFetchResult;
-		return response || { success: false, error: 'Empty page image fetch response' };
-	} catch (error) {
-		return { success: false, error: error instanceof Error ? error.message : String(error) };
-	}
-}
-
 // Fetch proxy for extension pages (reader, highlights).
 // Returns a Promise for the webextension-polyfill.
 // On Firefox MV3, host_permissions require explicit user grant —
 // callers detect CORS_PERMISSION_NEEDED and prompt via permissions.request().
-browser.runtime.onMessage.addListener((request: unknown, sender: browser.Runtime.MessageSender) => {
+browser.runtime.onMessage.addListener((request: unknown) => {
 	if (typeof request !== 'object' || request === null) return;
-	if ((request as any).action === 'fetchImageAsDataUri') {
-		const imageRequest = request as { url: string; referrerUrl?: string; tabId?: number };
-		return fetchImageAsDataUri(imageRequest.url, imageRequest.referrerUrl, imageRequest.tabId || sender.tab?.id);
-	}
 	if ((request as any).action !== 'fetchProxy') return;
 	const { url, options } = request as { url: string; options?: any };
 	const fetchOptions: RequestInit = {};
@@ -378,19 +403,35 @@ browser.runtime.onMessage.addListener((request: unknown, sender: browser.Runtime
 			}
 			return { ok: false, status: 0, text: '', error: 'CORS_PERMISSION_NEEDED' };
 		});
-	});
+});
 
 browser.runtime.onMessage.addListener((request: unknown, sender: browser.Runtime.MessageSender, sendResponse: (response?: any) => void): true | undefined => {
 	if (typeof request === 'object' && request !== null) {
-		const typedRequest = request as { action: string; isActive?: boolean; hasHighlights?: boolean; tabId?: number; text?: string; section?: string; readerUrl?: string };
-		
+		const typedRequest = request as { action: string; isActive?: boolean; hasHighlights?: boolean; tabId?: number; text?: string; section?: string; readerUrl?: string; url?: string };
+
+		if (typedRequest.action === 'loadContentScriptForHighlights') {
+			const tabId = sender.tab?.id;
+			if (!tabId || !typedRequest.url) {
+				sendResponse({ success: false, loaded: false });
+				return true;
+			}
+			loadContentScriptForHighlights(tabId, typedRequest.url)
+				.then((loaded) => sendResponse({ success: true, loaded }))
+				.catch((error) => sendResponse({
+					success: false,
+					loaded: false,
+					error: error instanceof Error ? error.message : String(error),
+				}));
+			return true;
+		}
+
 		if (typedRequest.action === 'copy-to-clipboard' && typedRequest.text) {
 			// Use content script to copy to clipboard
 			browser.tabs.query({active: true, currentWindow: true}).then(async (tabs) => {
 				const currentTab = tabs[0];
 				if (currentTab && currentTab.id) {
 					try {
-						const response = await browser.tabs.sendMessage(currentTab.id, {
+						const response = await routeMessageToTab(currentTab.id, {
 							action: 'copy-text-to-clipboard',
 							text: typedRequest.text
 						});
@@ -412,7 +453,7 @@ browser.runtime.onMessage.addListener((request: unknown, sender: browser.Runtime
 		// fetchProxy is handled by a separate listener below
 
 		if (typedRequest.action === "extractContent" && sender.tab && sender.tab.id) {
-			browser.tabs.sendMessage(sender.tab.id, request).then(sendResponse);
+			sendMessageToContentScript(sender.tab.id, request).then(sendResponse);
 			return true;
 		}
 
@@ -483,6 +524,10 @@ browser.runtime.onMessage.addListener((request: unknown, sender: browser.Runtime
 				readerModeState[tabId] = typedRequest.isActive;
 				debouncedUpdateContextMenu(tabId);
 			}
+			if (typedRequest.isActive === true) {
+				incrementStat('readerMode', undefined, undefined, sender.tab.url, sender.tab.title)
+					.catch((error) => debugLog('Reader', 'Failed to record reader mode stat:', error));
+			}
 		}
 
 		if (typedRequest.action === "highlightsCleared" && sender.tab) {
@@ -536,26 +581,17 @@ browser.runtime.onMessage.addListener((request: unknown, sender: browser.Runtime
 
 		if (typedRequest.action === "toggleReaderMode" && typedRequest.tabId) {
 			const tabId = typedRequest.tabId;
-			// Check if the tab is on the extension's reader.html page
-			exitReaderPageIfNeeded(tabId, typedRequest.readerUrl).then((wasReaderPage) => {
+			(async () => {
+				// Check if the tab is on the extension's reader.html page
+				const wasReaderPage = await exitReaderPageIfNeeded(tabId, typedRequest.readerUrl);
 				if (wasReaderPage) {
 					sendResponse({ success: true, isActive: false });
 					return;
 				}
-				injectReaderScript(tabId).then(() => {
-					browser.tabs.sendMessage(tabId, { action: "toggleReaderMode" })
-						.then((response: any) => {
-							if (response?.success) {
-								readerModeState[tabId] = response.isActive ?? false;
-								debouncedUpdateContextMenu(tabId);
-							}
-							sendResponse(response);
-						})
-						.catch(() => {
-							// Page may have reloaded before responding (reader restore)
-							sendResponse({ success: true, isActive: false });
-						});
-				});
+				sendResponse(await toggleReaderModeInTab(tabId));
+			})().catch(() => {
+				// Page may have reloaded before responding (reader restore)
+				sendResponse({ success: true, isActive: false });
 			});
 			return true;
 		}
@@ -739,26 +775,10 @@ browser.runtime.onMessage.addListener((request: unknown, sender: browser.Runtime
 		if (typedRequest.action === "openObsidianUrl") {
 			const url = (typedRequest as any).url;
 			if (url) {
-				browser.tabs.query({active: true, currentWindow: true}).then((tabs) => {
-					const currentTab = tabs[0];
-					if (currentTab && currentTab.id) {
-						browser.tabs.update(currentTab.id, { url: url }).then(() => {
-							sendResponse({ success: true });
-						}).catch((error) => {
-							console.error('Error opening Obsidian URL:', error);
-							sendResponse({
-								success: false,
-								error: error instanceof Error ? error.message : String(error)
-							});
-						});
-					} else {
-						sendResponse({
-							success: false,
-							error: 'No active tab found'
-						});
-					}
+				openObsidianUrl(url).then(() => {
+					sendResponse({ success: true });
 				}).catch((error) => {
-					console.error('Error querying tabs:', error);
+					console.error('Error opening Obsidian URL:', error);
 					sendResponse({
 						success: false,
 						error: error instanceof Error ? error.message : String(error)
@@ -803,16 +823,13 @@ browser.commands.onCommand.addListener(async (command, tab) => {
 		}
 	}
 	if (command === "toggle_highlighter" && tab?.id) {
-		await ensureContentScriptLoadedInBackground(tab.id);
-		toggleHighlighterMode(tab.id);
+		await toggleHighlighterMode(tab.id);
 	}
 	if (command === "copy_to_clipboard" && tab?.id) {
-		await browser.tabs.sendMessage(tab.id, { action: "copyToClipboard" });
+		await sendMessageToContentScript(tab.id, { action: "copyToClipboard" });
 	}
 	if (command === "toggle_reader" && tab?.id) {
-		await ensureContentScriptLoadedInBackground(tab.id);
-		await injectReaderScript(tab.id);
-		await browser.tabs.sendMessage(tab.id, { action: "toggleReaderMode" });
+		await toggleReaderModeInTab(tab.id);
 	}
 });
 
@@ -848,17 +865,17 @@ const debouncedUpdateContextMenu = debounce(async (tabId: number) => {
 				},
 				{
 					id: 'copy-markdown-to-clipboard',
-					title: browser.i18n.getMessage('copyToClipboard'),
+					title: getMessage('copyToClipboard'),
 					contexts: ["page", "selection"]
 				},
 				{
 					id: isReaderMode ? "exit-reader" : "enter-reader",
-					title: isReaderMode ? browser.i18n.getMessage('disableReader') : browser.i18n.getMessage('readerOn'),
+					title: isReaderMode ? getMessage('disableReader') : getMessage('readerOn'),
 					contexts: ["page", "selection"]
 				},
 				{
 					id: isHighlighterMode ? "exit-highlighter" : "enter-highlighter",
-					title: isHighlighterMode ? browser.i18n.getMessage('disableHighlighter') : browser.i18n.getMessage('highlighterOn'),
+					title: isHighlighterMode ? getMessage('disableHighlighter') : getMessage('highlighterOn'),
 					contexts: ["page","image", "video", "audio"]
 				},
 				{
@@ -873,7 +890,7 @@ const debouncedUpdateContextMenu = debounce(async (tabId: number) => {
 				},
 				{
 					id: 'open-embedded',
-					title: browser.i18n.getMessage('openEmbedded'),
+					title: getMessage('openEmbedded'),
 					contexts: ["page", "selection"]
 				}
 			];
@@ -882,7 +899,7 @@ const debouncedUpdateContextMenu = debounce(async (tabId: number) => {
 		if (browserType === 'chrome') {
 			menuItems.push({
 				id: 'open-side-panel',
-				title: browser.i18n.getMessage('openSidePanel'),
+				title: getMessage('openSidePanel'),
 				contexts: ["page", "selection"]
 			});
 		}
@@ -909,23 +926,15 @@ browser.contextMenus.onClicked.addListener(async (info, tab) => {
 	} else if (info.menuItemId === "highlight-element" && tab && tab.id) {
 		await highlightElement(tab.id, info);
 	} else if ((info.menuItemId === "enter-reader" || info.menuItemId === "exit-reader") && tab && tab.id) {
-		await ensureContentScriptLoadedInBackground(tab.id);
-		await injectReaderScript(tab.id);
-		const response = await browser.tabs.sendMessage(tab.id, { action: "toggleReaderMode" }) as { success?: boolean; isActive?: boolean };
-		if (response?.success) {
-			readerModeState[tab.id] = response.isActive ?? false;
-			debouncedUpdateContextMenu(tab.id);
-		}
+		await toggleReaderModeInTab(tab.id);
 	} else if (info.menuItemId === 'open-embedded' && tab && tab.id) {
-		await ensureContentScriptLoadedInBackground(tab.id);
-		await browser.tabs.sendMessage(tab.id, { action: "toggle-iframe" });
+		await sendMessageToContentScript(tab.id, { action: "toggle-iframe" });
 	} else if (info.menuItemId === 'open-side-panel' && tab && tab.id && tab.windowId) {
 		chrome.sidePanel.open({ tabId: tab.id });
 		sidePanelOpenWindows.add(tab.windowId);
 		await ensureContentScriptLoadedInBackground(tab.id);
 	} else if (info.menuItemId === 'copy-markdown-to-clipboard' && tab && tab.id) {
-		await ensureContentScriptLoadedInBackground(tab.id);
-		await browser.tabs.sendMessage(tab.id, { action: "copyMarkdownToClipboard" });
+		await sendMessageToContentScript(tab.id, { action: "copyMarkdownToClipboard" });
 	}
 });
 
@@ -970,15 +979,18 @@ async function paintHighlights(tabId: number) {
 			return;
 		}
 
-		await ensureContentScriptLoadedInBackground(tabId);
-		await browser.tabs.sendMessage(tabId, { action: "paintHighlights" });
+		await sendMessageToContentScript(tabId, { action: "paintHighlights" });
 
 	} catch (error) {
 		console.error('Error painting highlights:', error);
 	}
 }
 
-async function setHighlighterMode(tabId: number, activate: boolean) {
+function setHighlighterMode(tabId: number, activate: boolean): Promise<void> {
+	return queueHighlighterModeChange(tabId, () => applyHighlighterMode(tabId, activate));
+}
+
+async function applyHighlighterMode(tabId: number, activate: boolean) {
 	try {
 		// First, check if the tab exists
 		const tab = await browser.tabs.get(tabId);
@@ -991,12 +1003,8 @@ async function setHighlighterMode(tabId: number, activate: boolean) {
 			return;
 		}
 
-		// Then, ensure the content script is loaded
-		await ensureContentScriptLoadedInBackground(tabId);
-
-		// Now try to send the message
 		highlighterModeState[tabId] = activate;
-		await browser.tabs.sendMessage(tabId, { action: "setHighlighterMode", isActive: activate });
+		await sendMessageToContentScript(tabId, { action: "setHighlighterMode", isActive: activate });
 		debouncedUpdateContextMenu(tabId);
 		await sendMessageToPopup(tabId, { action: "updatePopupHighlighterUI", isActive: activate });
 
@@ -1009,12 +1017,16 @@ async function setHighlighterMode(tabId: number, activate: boolean) {
 	}
 }
 
-async function toggleHighlighterMode(tabId: number): Promise<boolean> {
+function toggleHighlighterMode(tabId: number): Promise<boolean> {
+	return queueHighlighterModeChange(tabId, () => applyHighlighterToggle(tabId));
+}
+
+async function applyHighlighterToggle(tabId: number): Promise<boolean> {
 	try {
 		const currentMode = getHighlighterModeForTab(tabId);
 		const newMode = !currentMode;
+		await sendMessageToContentScript(tabId, { action: "setHighlighterMode", isActive: newMode });
 		highlighterModeState[tabId] = newMode;
-		await browser.tabs.sendMessage(tabId, { action: "setHighlighterMode", isActive: newMode });
 		debouncedUpdateContextMenu(tabId);
 		await sendMessageToPopup(tabId, { action: "updatePopupHighlighterUI", isActive: newMode });
 		return newMode;
@@ -1025,27 +1037,24 @@ async function toggleHighlighterMode(tabId: number): Promise<boolean> {
 }
 
 async function highlightSelection(tabId: number, info: browser.Menus.OnClickData) {
-	highlighterModeState[tabId] = true;
-	
 	const highlightData: Partial<TextHighlightData> = {
 		id: Date.now().toString(),
 		type: 'text',
 		content: info.selectionText || '',
 	};
 
-	await browser.tabs.sendMessage(tabId, { 
+	await sendMessageToContentScript(tabId, {
 		action: "highlightSelection", 
 		isActive: true,
 		highlightData,
 	});
+	highlighterModeState[tabId] = true;
 	hasHighlights = true;
 	debouncedUpdateContextMenu(tabId);
 }
 
 async function highlightElement(tabId: number, info: browser.Menus.OnClickData) {
-	highlighterModeState[tabId] = true;
-
-	await browser.tabs.sendMessage(tabId, { 
+	await sendMessageToContentScript(tabId, {
 		action: "highlightElement", 
 		isActive: true,
 		targetElementInfo: {
@@ -1054,8 +1063,20 @@ async function highlightElement(tabId: number, info: browser.Menus.OnClickData) 
 			pageUrl: info.pageUrl
 		}
 	});
+	highlighterModeState[tabId] = true;
 	hasHighlights = true;
 	debouncedUpdateContextMenu(tabId);
+}
+
+async function toggleReaderModeInTab(tabId: number): Promise<{ success?: boolean; isActive?: boolean }> {
+	await ensureContentScriptLoadedInBackground(tabId);
+	await injectReaderScript(tabId);
+	const response = await browser.tabs.sendMessage(tabId, { action: "toggleReaderMode" }) as { success?: boolean; isActive?: boolean };
+	if (response?.success) {
+		readerModeState[tabId] = response.isActive ?? false;
+		debouncedUpdateContextMenu(tabId);
+	}
+	return response;
 }
 
 async function injectReaderScript(tabId: number) {
@@ -1115,8 +1136,7 @@ async function openPopup(): Promise<void> {
 		const tabs = await browser.tabs.query({ active: true, currentWindow: true });
 		const tab = tabs[0];
 		if (tab?.id && tab.url && isValidUrl(tab.url) && !isBlankPage(tab.url)) {
-			await ensureContentScriptLoadedInBackground(tab.id);
-			await browser.tabs.sendMessage(tab.id, { action: "toggle-iframe" });
+			await sendMessageToContentScript(tab.id, { action: "toggle-iframe" });
 			return;
 		}
 		// Fall through to popup if tab is invalid
@@ -1128,16 +1148,9 @@ browser.action.onClicked.addListener(async (tab) => {
 	if (!tab?.id || !tab.url || !isValidUrl(tab.url) || isBlankPage(tab.url)) return;
 
 	if (currentOpenBehavior === 'reader') {
-		await ensureContentScriptLoadedInBackground(tab.id);
-		await injectReaderScript(tab.id);
-		const response = await browser.tabs.sendMessage(tab.id, { action: "toggleReaderMode" }) as { success?: boolean; isActive?: boolean };
-		if (response?.success) {
-			readerModeState[tab.id] = response.isActive ?? false;
-			debouncedUpdateContextMenu(tab.id);
-		}
+		await toggleReaderModeInTab(tab.id);
 	} else if (currentOpenBehavior === 'embedded') {
-		await ensureContentScriptLoadedInBackground(tab.id);
-		await browser.tabs.sendMessage(tab.id, { action: "toggle-iframe" });
+		await sendMessageToContentScript(tab.id, { action: "toggle-iframe" });
 	}
 });
 
@@ -1151,3 +1164,7 @@ browser.storage.onChanged.addListener((changes, area) => {
 initialize().catch(error => {
 	console.error('Failed to initialize background script:', error);
 });
+
+// Inline images (this fork). Kept at the end of the file, away from upstream's edits.
+import { initializeInlineImages } from './inline-images-background';
+initializeInlineImages(ensureContentScriptLoadedInBackground);

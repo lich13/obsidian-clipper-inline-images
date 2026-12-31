@@ -1,0 +1,7 @@
+{
+	"private": true,
+	"description": "CRX packaging for this fork. Separate from the root package so that its lockfile stays identical to upstream.",
+	"dependencies": {
+		"crx3": "2.0.0"
+	}
+}

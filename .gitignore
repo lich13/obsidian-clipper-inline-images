@@ -29,3 +29,6 @@ releases/
 .cursorrules
 .env
 context/
+
+# Local dist updates
+.dist-update.*/

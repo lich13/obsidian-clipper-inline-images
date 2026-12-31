@@ -1,0 +1,5 @@
+{
+	"name": "Obsidian Web Clipper Inline Images",
+	"description": "Save web pages to Obsidian with remote images embedded directly in Markdown as data URIs.",
+	"update_url": "https://lich13.github.io/obsidian-clipper-inline-images/updates.xml"
+}

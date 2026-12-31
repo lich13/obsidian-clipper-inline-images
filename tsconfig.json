@@ -1,10 +1,11 @@
 {
 	"compilerOptions": {
+		"baseUrl": "src",
 		"paths": {
-			"*": ["./src/*"],
-			"managers/*": ["./src/managers/*"],
-			"utils/*": ["./src/utils/*"],
-			"icons": ["./src/icons"]
+			"*": ["*"],
+			"managers/*": ["managers/*"],
+			"utils/*": ["utils/*"],
+			"icons": ["icons"]
 		},
 		"target": "es6",
 		"module": "es6",
@@ -16,7 +17,7 @@
 		"rootDir": "./src",
 		"sourceMap": true,
 		"typeRoots": ["./node_modules/@types", "./src/types"],
-		"moduleResolution": "bundler",
+		"moduleResolution": "node",
 		"types": ["chrome", "webextension-polyfill", "node", "webpack-env"],
 		"lib": ["es2017", "dom"]
 	},
